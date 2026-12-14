@@ -6,8 +6,9 @@ Desktop tool for checking Fincon Accounting stock sold after sitting in the stor
 
 - **Portable single Windows `.exe`** with zero external dependencies—drop it into any folder with your Fincon exports and run.
 - **Auto-detects `SALESAN.TXT` and `STOCK.TXT`** in the executable's current directory, with **Browse** and **Change Folder** options.
-- **Weekly grouping (Monday → Sunday)** displaying Invoice Number, Item Code, Description, Sales Rep, Customer Info, Date Purchased, Date Sold, Days in Store, Quantity, and Sold Price.
-- **Live search**, configurable day threshold (default `120`), optional credit note toggle, and **Export to Excel (`.xlsx`) / CSV**.
+- **Weekly & Sales Rep grouping (Monday → Sunday → Sales Rep)** displaying Invoice Number, Item Code, Description, Sales Rep, Customer Info, Date Purchased, Date Sold, Days in Store, Quantity, Sold Price, Profit, and Commission.
+- **Automatic credit-note netting** removes credited items from the list before computing rep totals and per-item commissions (R10 increments, capped by item profit).
+- **Live search**, configurable day threshold (default `120`), and **Export to Excel (`.xlsx`) / CSV**.
 
 ## Download Windows Executable
 

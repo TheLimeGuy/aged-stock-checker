@@ -21,8 +21,8 @@ def _run_self_test() -> int:
         stock_path = tmp_dir / "STOCK.TXT"
         sales_path.write_text(
             '"YEAR:","CURRENT"\n\n'
-            '"ITEM NUMBER","DESCRIPTION","REP","DOCNO","ACCNO","DATE","QUANTITY","RETAIL"\n'
-            '"SKU1","TEST ITEM","001","000001","CUST1","14/12/2026","1.00","100.00"\n',
+            '"ITEM NUMBER","DESCRIPTION","REP","DOCNO","ACCNO","DATE","QUANTITY","RETAIL","GROSS"\n'
+            '"SKU1","TEST ITEM","001","000001","CUST1","14/12/2026","1.00","500.00","150.00"\n',
             encoding="utf-8",
         )
         stock_path.write_text(
@@ -32,6 +32,7 @@ def _run_self_test() -> int:
         )
         result = run_analysis(sales_path, stock_path, min_days=120)
         assert result.stats.aged_sales_count == 1
+        assert result.stats.total_commission == 20.0
         assert pd.notna(result.dataframe["sold_price"].iloc[0])
 
         xlsx_path = tmp_dir / "out.xlsx"
@@ -39,7 +40,7 @@ def _run_self_test() -> int:
         export_to_excel(result, xlsx_path)
         export_to_csv(result, csv_path)
         wb = openpyxl.load_workbook(xlsx_path)
-        assert wb.sheetnames == ["Weekly Summary", "Aged Stock Sales"]
+        assert wb.sheetnames == ["Rep Summary (Weekly)", "Weekly Summary", "Aged Stock Sales"]
         assert csv_path.is_file()
 
     assert QApplication is not None

@@ -1,10 +1,11 @@
-"""Fincon Accounting parser, 120-day aged stock analyzer, and exporters."""
+"""Fincon Accounting parser, 120-day aged stock analyzer, commission engine, and exporters."""
 
 from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
 import openpyxl  # Explicit import ensures PyInstaller bundles openpyxl reliably.
@@ -22,12 +23,24 @@ SALES_REQUIRED_COLUMNS = {
     "DATE",
     "QUANTITY",
     "RETAIL",
+    "GROSS",
 }
 
 STOCK_REQUIRED_COLUMNS = {"STOCKNO", "LPDATE"}
 STOCK_OPTIONAL_COLUMNS = {"DESCRIP", "ITEMTYPE"}
 STOCK_COLUMNS_TO_LOAD = STOCK_REQUIRED_COLUMNS | STOCK_OPTIONAL_COLUMNS
 NON_STOCK_ITEM_TYPES = {"1", "2"}
+
+# (min_inclusive, max_exclusive, rate, min_comm, max_comm)
+COMMISSION_BRACKETS: tuple[tuple[Decimal, Decimal, Decimal, Decimal, Decimal], ...] = (
+    (Decimal("0"), Decimal("1000"), Decimal("0.05"), Decimal("10"), Decimal("20")),
+    (Decimal("1000"), Decimal("4000"), Decimal("0.035"), Decimal("20"), Decimal("50")),
+    (Decimal("4000"), Decimal("9000"), Decimal("0.02"), Decimal("50"), Decimal("150")),
+    (Decimal("9000"), Decimal("13000"), Decimal("0.0175"), Decimal("150"), Decimal("200")),
+)
+FLAT_TOP_THRESHOLD = Decimal("13000")
+FLAT_TOP_COMMISSION = Decimal("250")
+COMMISSION_INCREMENT = Decimal("10")
 
 OUTPUT_COLUMNS = [
     "week_start",
@@ -43,6 +56,8 @@ OUTPUT_COLUMNS = [
     "days_in_store",
     "quantity",
     "sold_price",
+    "profit",
+    "commission",
 ]
 
 
@@ -52,23 +67,38 @@ class FinconFileError(Exception):
 
 @dataclass(frozen=True)
 class AnalysisStats:
-    """Summary counts from parsing and matching SALESAN and STOCK files."""
+    """Summary counts from parsing, credit netting, and commission calculation."""
 
     total_sales_rows: int
     matched_stock_rows: int
     unmatched_rows: int
     non_stock_excluded_rows: int
     missing_purchase_date_rows: int
-    returns_excluded_rows: int
+    credited_items_removed: int
     aged_sales_count: int
     weeks_count: int
     total_qty: float
     total_sold_price: float
+    total_profit: float
+    total_commission: float
+
+
+@dataclass(frozen=True)
+class RepGroup:
+    """Sales rep subtotal and line items within a single Monday-to-Sunday week."""
+
+    sales_rep: str
+    item_count: int
+    total_qty: float
+    total_sold_price: float
+    total_profit: float
+    total_commission: float
+    rows: pd.DataFrame
 
 
 @dataclass(frozen=True)
 class WeeklyGroup:
-    """One Monday-to-Sunday week containing aged stock sales."""
+    """One Monday-to-Sunday week containing sales rep subgroups of aged stock sales."""
 
     week_start: date
     week_end: date
@@ -76,6 +106,9 @@ class WeeklyGroup:
     item_count: int
     total_qty: float
     total_sold_price: float
+    total_profit: float
+    total_commission: float
+    rep_groups: list[RepGroup]
     rows: pd.DataFrame
 
 
@@ -86,6 +119,37 @@ class AnalysisResult:
     dataframe: pd.DataFrame
     weekly_groups: list[WeeklyGroup]
     stats: AnalysisStats
+
+
+def calculate_item_commission(sold_price: float, profit: float, quantity: float) -> float:
+    """Calculate item commission in R10 increments, per unit, capped by item profit."""
+    qty_dec = Decimal(str(quantity))
+    price_dec = Decimal(str(sold_price))
+    profit_dec = Decimal(str(profit))
+
+    if qty_dec <= 0 or price_dec <= 0 or profit_dec <= 0:
+        return 0.0
+
+    unit_price = price_dec / qty_dec
+    if unit_price >= FLAT_TOP_THRESHOLD:
+        unit_comm = FLAT_TOP_COMMISSION
+    else:
+        unit_comm = Decimal("0")
+        for lo, hi, rate, min_comm, max_comm in COMMISSION_BRACKETS:
+            if lo <= unit_price < hi:
+                raw = unit_price * rate
+                clamped = min(max(raw, min_comm), max_comm)
+                unit_comm = (
+                    clamped / COMMISSION_INCREMENT
+                ).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * COMMISSION_INCREMENT
+                break
+
+    line_comm = unit_comm * qty_dec
+    capped = min(line_comm, profit_dec)
+    payout = (capped / COMMISSION_INCREMENT).to_integral_value(
+        rounding=ROUND_FLOOR
+    ) * COMMISSION_INCREMENT
+    return float(max(payout, Decimal("0")))
 
 
 def _clean_column_name(col: object) -> str:
@@ -215,7 +279,17 @@ def load_sales_data(path: Path) -> pd.DataFrame:
     df = _read_csv_with_fallback(path, encoding, skiprows=header_idx)
     df = _normalize_and_validate_columns(df, SALES_REQUIRED_COLUMNS, path.name, "Sales Analysis")
 
-    for col in ("ITEM NUMBER", "DESCRIPTION", "REP", "DOCNO", "ACCNO", "DATE", "QUANTITY", "RETAIL"):
+    for col in (
+        "ITEM NUMBER",
+        "DESCRIPTION",
+        "REP",
+        "DOCNO",
+        "ACCNO",
+        "DATE",
+        "QUANTITY",
+        "RETAIL",
+        "GROSS",
+    ):
         df[col] = df[col].astype(str).str.strip()
 
     item_upper = df["ITEM NUMBER"].str.upper()
@@ -232,6 +306,7 @@ def load_sales_data(path: Path) -> pd.DataFrame:
 
     df["quantity"] = _parse_numeric_series(df["QUANTITY"])
     df["sold_price"] = _parse_numeric_series(df["RETAIL"])
+    df["profit"] = _parse_numeric_series(df["GROSS"])
     return df
 
 
@@ -268,28 +343,128 @@ def load_stock_data(path: Path) -> pd.DataFrame:
     return df
 
 
+def _cancel_credited_items(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Cancel prior positive sales matching Item Number + Customer (sale_date <= credit_date)."""
+    pos_df = df[df["quantity"] > 0].copy().reset_index(drop=True)
+    cred_df = df[df["quantity"] < 0].copy()
+
+    if pos_df.empty or cred_df.empty:
+        return pos_df, 0
+
+    pos_df["_orig_qty"] = pos_df["quantity"].astype(float)
+    pos_df["_rem_qty"] = pos_df["quantity"].astype(float)
+
+    # Index positive rows by (ITEM NUMBER, ACCNO) for fast matching
+    by_key: dict[tuple[str, str], list[int]] = {}
+    for idx, row in pos_df.iterrows():
+        key = (row["ITEM NUMBER"], row["ACCNO"])
+        by_key.setdefault(key, []).append(idx)
+
+    cred_df = cred_df.sort_values(by=["sale_date", "DOCNO"], ascending=[True, True])
+    removed_count = 0
+
+    item_idx = cred_df.columns.get_loc("ITEM NUMBER")
+    acc_idx = cred_df.columns.get_loc("ACCNO")
+    date_idx = cred_df.columns.get_loc("sale_date")
+    qty_idx = cred_df.columns.get_loc("quantity")
+    price_idx = cred_df.columns.get_loc("sold_price")
+
+    for cred_row in cred_df.itertuples(index=False, name=None):
+        key = (cred_row[item_idx], cred_row[acc_idx])
+        candidates = by_key.get(key)
+        if not candidates:
+            continue
+
+        cred_date = cred_row[date_idx]
+        need_qty = abs(float(cred_row[qty_idx]))
+        cred_unit_price = abs(float(cred_row[price_idx])) / need_qty if need_qty > 0 else 0.0
+
+        eligible_indices = [
+            idx
+            for idx in candidates
+            if pos_df.at[idx, "_rem_qty"] > 1e-9 and pos_df.at[idx, "sale_date"] <= cred_date
+        ]
+        if not eligible_indices:
+            continue
+
+        # Prefer exact unit-price match first, then newest prior sale first
+        eligible_indices.sort(
+            key=lambda idx: (
+                abs((pos_df.at[idx, "sold_price"] / pos_df.at[idx, "_orig_qty"]) - cred_unit_price)
+                < 0.02,
+                pos_df.at[idx, "sale_date"],
+                pos_df.at[idx, "DOCNO"],
+            ),
+            reverse=True,
+        )
+
+        for idx in eligible_indices:
+            if need_qty <= 1e-9:
+                break
+            rem = pos_df.at[idx, "_rem_qty"]
+            take = min(rem, need_qty)
+            new_rem = rem - take
+            pos_df.at[idx, "_rem_qty"] = new_rem
+            need_qty -= take
+            if new_rem <= 1e-9:
+                removed_count += 1
+
+    kept = pos_df[pos_df["_rem_qty"] > 1e-9].copy()
+    partial_mask = kept["_rem_qty"] < (kept["_orig_qty"] - 1e-9)
+    if partial_mask.any():
+        ratio = kept.loc[partial_mask, "_rem_qty"] / kept.loc[partial_mask, "_orig_qty"]
+        kept.loc[partial_mask, "sold_price"] = (kept.loc[partial_mask, "sold_price"] * ratio).round(2)
+        kept.loc[partial_mask, "profit"] = (kept.loc[partial_mask, "profit"] * ratio).round(2)
+        kept.loc[partial_mask, "quantity"] = kept.loc[partial_mask, "_rem_qty"]
+
+    kept = kept.drop(columns=["_orig_qty", "_rem_qty"]).reset_index(drop=True)
+    return kept, removed_count
+
+
 def _format_week_label(week_start: date, week_end: date) -> str:
     """Format Monday-to-Sunday range label for display and exports."""
     return f"Mon {week_start:%d %b %Y} - Sun {week_end:%d %b %Y}"
 
 
 def _build_weekly_groups(result_df: pd.DataFrame) -> list[WeeklyGroup]:
-    """Group sorted aged sales DataFrame into Monday-to-Sunday WeeklyGroup objects."""
+    """Group sorted aged sales DataFrame into WeekGroup -> RepGroup hierarchy."""
     if result_df.empty:
         return []
 
     weekly_groups: list[WeeklyGroup] = []
-    for week_start, group_df in result_df.groupby("week_start", sort=False):
-        week_end = group_df["week_end"].iloc[0]
+    for week_start, week_df in result_df.groupby("week_start", sort=False):
+        week_end = week_df["week_end"].iloc[0]
+
+        rep_groups: list[RepGroup] = []
+        for rep, rep_df in week_df.groupby("sales_rep", sort=True):
+            rep_sorted = rep_df.sort_values(
+                by=["date_sold", "invoice_number", "item_number"],
+                ascending=[False, True, True],
+            ).reset_index(drop=True)
+            rep_groups.append(
+                RepGroup(
+                    sales_rep=str(rep),
+                    item_count=len(rep_sorted),
+                    total_qty=float(rep_sorted["quantity"].sum()),
+                    total_sold_price=round(float(rep_sorted["sold_price"].sum()), 2),
+                    total_profit=round(float(rep_sorted["profit"].sum()), 2),
+                    total_commission=round(float(rep_sorted["commission"].sum()), 2),
+                    rows=rep_sorted,
+                )
+            )
+
         weekly_groups.append(
             WeeklyGroup(
                 week_start=week_start,
                 week_end=week_end,
-                week_label=group_df["week_label"].iloc[0],
-                item_count=len(group_df),
-                total_qty=float(group_df["quantity"].sum()),
-                total_sold_price=round(float(group_df["sold_price"].sum()), 2),
-                rows=group_df.reset_index(drop=True),
+                week_label=week_df["week_label"].iloc[0],
+                item_count=len(week_df),
+                total_qty=float(week_df["quantity"].sum()),
+                total_sold_price=round(float(week_df["sold_price"].sum()), 2),
+                total_profit=round(float(week_df["profit"].sum()), 2),
+                total_commission=round(float(week_df["commission"].sum()), 2),
+                rep_groups=rep_groups,
+                rows=week_df.reset_index(drop=True),
             )
         )
     return weekly_groups
@@ -300,9 +475,8 @@ def analyze_aged_stock(
     stock_df: pd.DataFrame,
     *,
     min_days: int = 120,
-    include_returns: bool = False,
 ) -> AnalysisResult:
-    """Join sales with stock purchase dates and group >`min_days` aged sales per Mon-Sun week."""
+    """Join sales with stock purchase dates, cancel credits, compute commissions, and group."""
     if min_days < 1:
         raise ValueError("min_days must be at least 1.")
 
@@ -329,13 +503,7 @@ def analyze_aged_stock(
     eligible["days_in_store"] = (eligible["sale_date"] - eligible["purchase_date"]).dt.days
 
     over_threshold = eligible[eligible["days_in_store"] > min_days].copy()
-
-    if include_returns:
-        returns_excluded_rows = 0
-        filtered = over_threshold
-    else:
-        returns_excluded_rows = int((over_threshold["quantity"] <= 0).sum())
-        filtered = over_threshold[over_threshold["quantity"] > 0].copy()
+    filtered, credited_items_removed = _cancel_credited_items(over_threshold)
 
     if filtered.empty:
         empty_df = pd.DataFrame(columns=OUTPUT_COLUMNS)
@@ -348,11 +516,13 @@ def analyze_aged_stock(
                 unmatched_rows=unmatched_rows,
                 non_stock_excluded_rows=non_stock_excluded_rows,
                 missing_purchase_date_rows=missing_purchase_date_rows,
-                returns_excluded_rows=returns_excluded_rows,
+                credited_items_removed=credited_items_removed,
                 aged_sales_count=0,
                 weeks_count=0,
                 total_qty=0.0,
                 total_sold_price=0.0,
+                total_profit=0.0,
+                total_commission=0.0,
             ),
         )
 
@@ -364,6 +534,14 @@ def analyze_aged_stock(
     week_ends = week_starts.map(lambda d: d + timedelta(days=6))
     week_labels = [
         _format_week_label(ws, we) for ws, we in zip(week_starts, week_ends, strict=True)
+    ]
+
+    sold_prices = filtered["sold_price"].astype(float).round(2)
+    profits = filtered["profit"].astype(float).round(2)
+    quantities = filtered["quantity"].astype(float)
+    commissions = [
+        calculate_item_commission(sp, pr, q)
+        for sp, pr, q in zip(sold_prices, profits, quantities, strict=True)
     ]
 
     result_df = pd.DataFrame(
@@ -379,14 +557,16 @@ def analyze_aged_stock(
             "date_purchased": filtered["purchase_date"].dt.date.values,
             "date_sold": sale_dates.dt.date.values,
             "days_in_store": filtered["days_in_store"].astype(int).values,
-            "quantity": filtered["quantity"].astype(float).values,
-            "sold_price": filtered["sold_price"].astype(float).round(2).values,
+            "quantity": quantities.values,
+            "sold_price": sold_prices.values,
+            "profit": profits.values,
+            "commission": commissions,
         }
     )
 
     result_df = result_df.sort_values(
-        by=["week_start", "date_sold", "invoice_number", "item_number"],
-        ascending=[False, False, True, True],
+        by=["week_start", "sales_rep", "date_sold", "invoice_number", "item_number"],
+        ascending=[False, True, False, True, True],
     ).reset_index(drop=True)
 
     weekly_groups = _build_weekly_groups(result_df)
@@ -396,17 +576,19 @@ def analyze_aged_stock(
         unmatched_rows=unmatched_rows,
         non_stock_excluded_rows=non_stock_excluded_rows,
         missing_purchase_date_rows=missing_purchase_date_rows,
-        returns_excluded_rows=returns_excluded_rows,
+        credited_items_removed=credited_items_removed,
         aged_sales_count=len(result_df),
         weeks_count=len(weekly_groups),
         total_qty=float(result_df["quantity"].sum()),
         total_sold_price=round(float(result_df["sold_price"].sum()), 2),
+        total_profit=round(float(result_df["profit"].sum()), 2),
+        total_commission=round(float(result_df["commission"].sum()), 2),
     )
     return AnalysisResult(dataframe=result_df, weekly_groups=weekly_groups, stats=stats)
 
 
 def filter_analysis_result(result: AnalysisResult, query: str) -> AnalysisResult:
-    """Filter an AnalysisResult by search text and recompute weekly groups and KPI totals."""
+    """Filter an AnalysisResult by search text and recompute week/rep groups and totals."""
     needle = query.strip().lower()
     if not needle or result.dataframe.empty:
         return result
@@ -428,12 +610,18 @@ def filter_analysis_result(result: AnalysisResult, query: str) -> AnalysisResult
         unmatched_rows=result.stats.unmatched_rows,
         non_stock_excluded_rows=result.stats.non_stock_excluded_rows,
         missing_purchase_date_rows=result.stats.missing_purchase_date_rows,
-        returns_excluded_rows=result.stats.returns_excluded_rows,
+        credited_items_removed=result.stats.credited_items_removed,
         aged_sales_count=len(filtered_df),
         weeks_count=len(weekly_groups),
         total_qty=float(filtered_df["quantity"].sum()) if not filtered_df.empty else 0.0,
         total_sold_price=(
             round(float(filtered_df["sold_price"].sum()), 2) if not filtered_df.empty else 0.0
+        ),
+        total_profit=(
+            round(float(filtered_df["profit"].sum()), 2) if not filtered_df.empty else 0.0
+        ),
+        total_commission=(
+            round(float(filtered_df["commission"].sum()), 2) if not filtered_df.empty else 0.0
         ),
     )
     return AnalysisResult(dataframe=filtered_df, weekly_groups=weekly_groups, stats=stats)
@@ -444,17 +632,11 @@ def run_analysis(
     stock_path: Path,
     *,
     min_days: int = 120,
-    include_returns: bool = False,
 ) -> AnalysisResult:
     """Load both Fincon files and run the aged stock analysis."""
     sales_df = load_sales_data(sales_path)
     stock_df = load_stock_data(stock_path)
-    return analyze_aged_stock(
-        sales_df,
-        stock_df,
-        min_days=min_days,
-        include_returns=include_returns,
-    )
+    return analyze_aged_stock(sales_df, stock_df, min_days=min_days)
 
 
 def _prepare_export_dataframe(result: AnalysisResult, *, format_dates: bool = False) -> pd.DataFrame:
@@ -477,6 +659,8 @@ def _prepare_export_dataframe(result: AnalysisResult, *, format_dates: bool = Fa
             "days_in_store": "Days in Store",
             "quantity": "Quantity",
             "sold_price": "Sold Price",
+            "profit": "Profit",
+            "commission": "Commission",
         }
     )
 
@@ -525,8 +709,33 @@ def _format_excel_sheet(
 
 
 def export_to_excel(result: AnalysisResult, output_path: Path) -> None:
-    """Export aged stock results and a weekly summary sheet to Excel (.xlsx)."""
+    """Export rep weekly summary, weekly summary, and item details to Excel (.xlsx)."""
     export_df = _prepare_export_dataframe(result, format_dates=False)
+
+    rep_columns = [
+        "Week (Mon-Sun)",
+        "Sales Rep",
+        "Items Sold",
+        "Total Quantity",
+        "Total Sold Price",
+        "Total Profit",
+        "Commission Earned",
+    ]
+    rep_rows = [
+        {
+            "Week (Mon-Sun)": g.week_label,
+            "Sales Rep": rg.sales_rep,
+            "Items Sold": rg.item_count,
+            "Total Quantity": rg.total_qty,
+            "Total Sold Price": round(rg.total_sold_price, 2),
+            "Total Profit": round(rg.total_profit, 2),
+            "Commission Earned": round(rg.total_commission, 2),
+        }
+        for g in result.weekly_groups
+        for rg in g.rep_groups
+    ]
+    rep_df = pd.DataFrame(rep_rows, columns=rep_columns)
+
     summary_columns = [
         "Week (Mon-Sun)",
         "Week Start (Monday)",
@@ -534,6 +743,8 @@ def export_to_excel(result: AnalysisResult, output_path: Path) -> None:
         "Items Sold",
         "Total Quantity",
         "Total Sold Price",
+        "Total Profit",
+        "Total Commission",
     ]
     summary_rows = [
         {
@@ -543,41 +754,63 @@ def export_to_excel(result: AnalysisResult, output_path: Path) -> None:
             "Items Sold": g.item_count,
             "Total Quantity": g.total_qty,
             "Total Sold Price": round(g.total_sold_price, 2),
+            "Total Profit": round(g.total_profit, 2),
+            "Total Commission": round(g.total_commission, 2),
         }
         for g in result.weekly_groups
     ]
     summary_df = pd.DataFrame(summary_rows, columns=summary_columns)
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        rep_df.to_excel(writer, sheet_name="Rep Summary (Weekly)", index=False)
         summary_df.to_excel(writer, sheet_name="Weekly Summary", index=False)
         export_df.to_excel(writer, sheet_name="Aged Stock Sales", index=False)
 
+        bold_font = Font(bold=True)
+        rep_ws = writer.sheets["Rep Summary (Weekly)"]
+        if rep_rows:
+            r_tot = rep_ws.max_row + 1
+            rep_ws.cell(row=r_tot, column=1, value="GRAND TOTAL").font = bold_font
+            for col_idx, val in (
+                (3, result.stats.aged_sales_count),
+                (4, result.stats.total_qty),
+                (5, round(result.stats.total_sold_price, 2)),
+                (6, round(result.stats.total_profit, 2)),
+                (7, round(result.stats.total_commission, 2)),
+            ):
+                rep_ws.cell(row=r_tot, column=col_idx, value=val).font = bold_font
+
         summary_ws = writer.sheets["Weekly Summary"]
         if summary_rows:
-            total_row_idx = summary_ws.max_row + 1
-            bold_font = Font(bold=True)
-            summary_ws.cell(row=total_row_idx, column=1, value="GRAND TOTAL").font = bold_font
-            items_cell = summary_ws.cell(
-                row=total_row_idx, column=4, value=result.stats.aged_sales_count
-            )
-            qty_cell = summary_ws.cell(row=total_row_idx, column=5, value=result.stats.total_qty)
-            price_cell = summary_ws.cell(
-                row=total_row_idx, column=6, value=round(result.stats.total_sold_price, 2)
-            )
-            for cell in (items_cell, qty_cell, price_cell):
-                cell.font = bold_font
+            s_tot = summary_ws.max_row + 1
+            summary_ws.cell(row=s_tot, column=1, value="GRAND TOTAL").font = bold_font
+            for col_idx, val in (
+                (4, result.stats.aged_sales_count),
+                (5, result.stats.total_qty),
+                (6, round(result.stats.total_sold_price, 2)),
+                (7, round(result.stats.total_profit, 2)),
+                (8, round(result.stats.total_commission, 2)),
+            ):
+                summary_ws.cell(row=s_tot, column=col_idx, value=val).font = bold_font
 
+        _format_excel_sheet(
+            rep_ws,
+            date_headers=set(),
+            currency_headers={"Total Sold Price", "Total Profit", "Commission Earned"},
+            qty_headers={"Total Quantity"},
+            int_headers={"Items Sold"},
+        )
         _format_excel_sheet(
             summary_ws,
             date_headers={"Week Start (Monday)", "Week End (Sunday)"},
-            currency_headers={"Total Sold Price"},
+            currency_headers={"Total Sold Price", "Total Profit", "Total Commission"},
             qty_headers={"Total Quantity"},
             int_headers={"Items Sold"},
         )
         _format_excel_sheet(
             writer.sheets["Aged Stock Sales"],
             date_headers={"Date Purchased", "Date Sold"},
-            currency_headers={"Sold Price"},
+            currency_headers={"Sold Price", "Profit", "Commission"},
             qty_headers={"Quantity"},
             int_headers={"Days in Store"},
         )

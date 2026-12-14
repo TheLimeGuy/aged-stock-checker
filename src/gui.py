@@ -10,7 +10,6 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -288,10 +287,10 @@ class FileStatusCard(QFrame):
 
 
 class AgedStockWindow(QMainWindow):
-    """Main application window for checking aged Fincon stock sales."""
+    """Main application window for checking aged Fincon stock sales and rep commissions."""
 
     COLUMNS = [
-        "Week / Invoice No",
+        "Week / Rep / Invoice",
         "Item Code",
         "Description",
         "Sales Rep",
@@ -301,24 +300,28 @@ class AgedStockWindow(QMainWindow):
         "Days in Store",
         "Qty",
         "Sold Price",
+        "Profit",
+        "Commission",
     ]
     INITIAL_WIDTHS = {
         0: 235,
-        1: 145,
-        3: 80,
-        4: 95,
-        5: 105,
-        6: 105,
-        7: 95,
-        8: 70,
-        9: 105,
+        1: 135,
+        3: 75,
+        4: 90,
+        5: 100,
+        6: 100,
+        7: 90,
+        8: 65,
+        9: 95,
+        10: 95,
+        11: 100,
     }
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Fincon Aged Stock Checker")
-        self.resize(1320, 820)
-        self.setMinimumSize(1040, 660)
+        self.resize(1420, 840)
+        self.setMinimumSize(1120, 680)
 
         self.current_dir: Path = get_app_directory()
         self.sales_path: Path | None = None
@@ -352,7 +355,7 @@ class AgedStockWindow(QMainWindow):
         header_row = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        title = QLabel("Aged Stock Sales Checker")
+        title = QLabel("Aged Stock Sales & Commission Checker")
         title.setObjectName("titleLabel")
         self.subtitle_label = QLabel()
         self.subtitle_label.setObjectName("subtitleLabel")
@@ -402,9 +405,6 @@ class AgedStockWindow(QMainWindow):
         self.days_spin.setFixedWidth(80)
         self.days_spin.valueChanged.connect(self._on_threshold_changed)
 
-        self.returns_checkbox = QCheckBox("Include credit notes / returns")
-        self.returns_checkbox.stateChanged.connect(self._recompute_analysis)
-
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText(
             "Filter by invoice, item code, description, rep, or customer..."
@@ -433,7 +433,6 @@ class AgedStockWindow(QMainWindow):
 
         controls_layout.addWidget(days_label)
         controls_layout.addWidget(self.days_spin)
-        controls_layout.addWidget(self.returns_checkbox)
         controls_layout.addWidget(self.search_input, 1)
         controls_layout.addWidget(self.expand_all_btn)
         controls_layout.addWidget(self.collapse_all_btn)
@@ -447,7 +446,14 @@ class AgedStockWindow(QMainWindow):
         self.kpi_weeks = self._make_kpi_card("Weeks (Mon–Sun)")
         self.kpi_qty = self._make_kpi_card("Total Qty Sold")
         self.kpi_total = self._make_kpi_card("Total Sold Price")
-        for card, _ in (self.kpi_items, self.kpi_weeks, self.kpi_qty, self.kpi_total):
+        self.kpi_commission = self._make_kpi_card("Total Commission")
+        for card, _ in (
+            self.kpi_items,
+            self.kpi_weeks,
+            self.kpi_qty,
+            self.kpi_total,
+            self.kpi_commission,
+        ):
             kpi_row.addWidget(card, 1)
         main_layout.addLayout(kpi_row)
 
@@ -463,7 +469,7 @@ class AgedStockWindow(QMainWindow):
         self.error_banner.hide()
         main_layout.addWidget(self.error_banner)
 
-        # Weekly grouped results tree + empty state stack
+        # Weekly -> Rep grouped results tree + empty state stack
         self.results_stack = QStackedWidget()
         self.tree = QTreeWidget()
         self.tree.setColumnCount(len(self.COLUMNS))
@@ -519,8 +525,8 @@ class AgedStockWindow(QMainWindow):
 
     def _update_subtitle(self) -> None:
         self.subtitle_label.setText(
-            f"Checks Fincon SALESAN.TXT & STOCK.TXT for stock in store over "
-            f"{self.days_spin.value()} days, grouped Monday to Sunday."
+            f"Aged stock in store over {self.days_spin.value()} days, grouped by Week (Mon–Sun) "
+            "and Sales Rep, with credited items automatically removed."
         )
 
     def _on_threshold_changed(self) -> None:
@@ -710,13 +716,18 @@ class AgedStockWindow(QMainWindow):
             self._cached_sales[2],
             self._cached_stock[2],
             min_days=self.days_spin.value(),
-            include_returns=self.returns_checkbox.isChecked(),
         )
         self._render_tree()
 
     def _update_kpis(self, result: AnalysisResult | None) -> None:
         if result is None:
-            for _, lbl in (self.kpi_items, self.kpi_weeks, self.kpi_qty, self.kpi_total):
+            for _, lbl in (
+                self.kpi_items,
+                self.kpi_weeks,
+                self.kpi_qty,
+                self.kpi_total,
+                self.kpi_commission,
+            ):
                 lbl.setText("—")
             return
 
@@ -726,7 +737,22 @@ class AgedStockWindow(QMainWindow):
         self.kpi_qty[1].setText(
             f"{stats.total_qty:,.2f}" if stats.total_qty % 1 else f"{int(stats.total_qty):,}"
         )
-        self.kpi_total[1].setText(f"{stats.total_sold_price:,.2f}")
+        self.kpi_total[1].setText(f"R {stats.total_sold_price:,.2f}")
+        self.kpi_commission[1].setText(f"R {stats.total_commission:,.2f}")
+
+    def _style_group_row(
+        self,
+        item: QTreeWidgetItem,
+        bg_color: QBrush,
+        fg_color: QBrush,
+        font: QFont,
+    ) -> None:
+        for col in range(len(self.COLUMNS)):
+            item.setBackground(col, bg_color)
+            item.setForeground(col, fg_color)
+            item.setFont(col, font)
+        for right_col in (8, 9, 10, 11):
+            item.setTextAlignment(right_col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
     def _render_tree(self) -> None:
         self.tree.clear()
@@ -743,7 +769,8 @@ class AgedStockWindow(QMainWindow):
         self._visible_result = visible
 
         week_bg = QBrush(QColor("#eef2ff"))
-        week_fg = QBrush(QColor("#1e293b"))
+        rep_bg = QBrush(QColor("#ecfdf5"))
+        group_fg = QBrush(QColor("#0f172a"))
         bold_font = QFont()
         bold_font.setBold(True)
 
@@ -751,11 +778,15 @@ class AgedStockWindow(QMainWindow):
             qty_str = (
                 f"{group.total_qty:,.2f}" if group.total_qty % 1 else f"{int(group.total_qty):,}"
             )
+            rep_count = len(group.rep_groups)
             week_item = QTreeWidgetItem(
                 [
                     group.week_label,
                     "",
-                    f"{group.item_count} aged stock item{'s' if group.item_count != 1 else ''}",
+                    (
+                        f"{group.item_count} item{'s' if group.item_count != 1 else ''} • "
+                        f"{rep_count} rep{'s' if rep_count != 1 else ''}"
+                    ),
                     "",
                     "",
                     "",
@@ -763,39 +794,67 @@ class AgedStockWindow(QMainWindow):
                     "",
                     qty_str,
                     f"{group.total_sold_price:,.2f}",
+                    f"{group.total_profit:,.2f}",
+                    f"R {group.total_commission:,.2f}",
                 ]
             )
-            for col in range(len(self.COLUMNS)):
-                week_item.setBackground(col, week_bg)
-                week_item.setForeground(col, week_fg)
-                week_item.setFont(col, bold_font)
-            week_item.setTextAlignment(8, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            week_item.setTextAlignment(9, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self._style_group_row(week_item, week_bg, group_fg, bold_font)
 
-            for row in group.rows.itertuples(index=False):
-                row_qty = f"{row.quantity:,.2f}" if row.quantity % 1 else f"{int(row.quantity):,}"
-                values = [
-                    str(row.invoice_number),
-                    str(row.item_number),
-                    str(row.description),
-                    str(row.sales_rep),
-                    str(row.customer_info),
-                    row.date_purchased.strftime("%d/%m/%Y"),
-                    row.date_sold.strftime("%d/%m/%Y"),
-                    str(row.days_in_store),
-                    row_qty,
-                    f"{row.sold_price:,.2f}",
-                ]
-                child = QTreeWidgetItem(values)
-                for col_idx, val in enumerate(values):
-                    child.setToolTip(col_idx, val)
-                for right_col in (7, 8, 9):
-                    child.setTextAlignment(
-                        right_col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    )
-                if row.days_in_store >= 365:
-                    child.setForeground(7, QBrush(QColor("#b45309")))
-                week_item.addChild(child)
+            for rep_group in group.rep_groups:
+                rep_qty_str = (
+                    f"{rep_group.total_qty:,.2f}"
+                    if rep_group.total_qty % 1
+                    else f"{int(rep_group.total_qty):,}"
+                )
+                rep_item = QTreeWidgetItem(
+                    [
+                        f"Sales Rep: {rep_group.sales_rep}",
+                        "",
+                        f"{rep_group.item_count} aged item{'s' if rep_group.item_count != 1 else ''}",
+                        rep_group.sales_rep,
+                        "",
+                        "",
+                        "",
+                        "",
+                        rep_qty_str,
+                        f"{rep_group.total_sold_price:,.2f}",
+                        f"{rep_group.total_profit:,.2f}",
+                        f"R {rep_group.total_commission:,.2f}",
+                    ]
+                )
+                self._style_group_row(rep_item, rep_bg, group_fg, bold_font)
+
+                for row in rep_group.rows.itertuples(index=False):
+                    row_qty = f"{row.quantity:,.2f}" if row.quantity % 1 else f"{int(row.quantity):,}"
+                    values = [
+                        str(row.invoice_number),
+                        str(row.item_number),
+                        str(row.description),
+                        str(row.sales_rep),
+                        str(row.customer_info),
+                        row.date_purchased.strftime("%d/%m/%Y"),
+                        row.date_sold.strftime("%d/%m/%Y"),
+                        str(row.days_in_store),
+                        row_qty,
+                        f"{row.sold_price:,.2f}",
+                        f"{row.profit:,.2f}",
+                        f"R {row.commission:,.2f}",
+                    ]
+                    child = QTreeWidgetItem(values)
+                    for col_idx, val in enumerate(values):
+                        child.setToolTip(col_idx, val)
+                    for right_col in (7, 8, 9, 10, 11):
+                        child.setTextAlignment(
+                            right_col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                    if row.days_in_store >= 365:
+                        child.setForeground(7, QBrush(QColor("#b45309")))
+                    if row.commission > 0:
+                        child.setForeground(11, QBrush(QColor("#15803d")))
+                    rep_item.addChild(child)
+
+                week_item.addChild(rep_item)
+                rep_item.setExpanded(True)
 
             self.tree.addTopLevelItem(week_item)
             week_item.setExpanded(True)
@@ -827,7 +886,7 @@ class AgedStockWindow(QMainWindow):
             f"Unmatched (buy-outs): {stats.unmatched_rows:,}  •  "
             f"Non-stock (type 1/2): {stats.non_stock_excluded_rows:,}  •  "
             f"No purchase date: {stats.missing_purchase_date_rows:,}  •  "
-            f"Returns excluded: {stats.returns_excluded_rows:,}"
+            f"Credited items removed: {stats.credited_items_removed:,}"
         )
 
     def _on_tree_context_menu(self, position) -> None:
@@ -847,7 +906,7 @@ class AgedStockWindow(QMainWindow):
         copy_row.triggered.connect(lambda: self._copy_item_row(item))
         menu.addAction(copy_row)
 
-        if item.parent() is not None and item.text(0):
+        if item.parent() is not None and item.parent().parent() is not None and item.text(0):
             copy_inv = QAction(f"Copy Invoice No ({item.text(0)})", menu)
             copy_inv.triggered.connect(lambda: QApplication.clipboard().setText(item.text(0)))
             menu.addAction(copy_inv)
