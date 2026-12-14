@@ -26,8 +26,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest
 
-      - name: Run unit tests
-        run: pytest -v
+      - name: Run unit and GUI tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          pytest -v
+          python main.py --self-test
 
   build-windows:
     needs: test
@@ -49,10 +53,20 @@ jobs:
 
       - name: Build single-file Windows executable
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name AgedStockChecker main.py
+          pyinstaller --noconfirm --onefile --windowed --hidden-import=openpyxl --collect-submodules openpyxl --name AgedStockChecker main.py
           if (!(Test-Path "dist/AgedStockChecker.exe")) {
             Write-Error "AgedStockChecker.exe was not generated"
             exit 1
+          }
+
+      - name: Verify built Windows executable
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $proc = Start-Process -FilePath ".\dist\AgedStockChecker.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            Write-Error "AgedStockChecker.exe --self-test failed with exit code $($proc.ExitCode)"
+            exit $proc.ExitCode
           }
 
       - name: Upload AgedStockChecker.exe artifact

@@ -1,6 +1,55 @@
 """Entry point for Fincon Aged Stock Checker."""
 
-from src.gui import run_app
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _run_self_test() -> int:
+    """Verify frozen/packaged dependencies (pandas, openpyxl, PySide6) work end-to-end."""
+    import openpyxl
+    import pandas as pd
+    from PySide6.QtWidgets import QApplication
+
+    from src.analyzer import export_to_csv, export_to_excel, run_analysis
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        sales_path = tmp_dir / "SALESAN.TXT"
+        stock_path = tmp_dir / "STOCK.TXT"
+        sales_path.write_text(
+            '"YEAR:","CURRENT"\n\n'
+            '"ITEM NUMBER","DESCRIPTION","REP","DOCNO","ACCNO","DATE","QUANTITY","RETAIL"\n'
+            '"SKU1","TEST ITEM","001","000001","CUST1","14/12/2026","1.00","100.00"\n',
+            encoding="utf-8",
+        )
+        stock_path.write_text(
+            '"STOCKNO","DESCRIP","ITEMTYPE","LPDATE"\n'
+            '"SKU1","TEST ITEM","0","01/06/2026"\n',
+            encoding="utf-8",
+        )
+        result = run_analysis(sales_path, stock_path, min_days=120)
+        assert result.stats.aged_sales_count == 1
+        assert pd.notna(result.dataframe["sold_price"].iloc[0])
+
+        xlsx_path = tmp_dir / "out.xlsx"
+        csv_path = tmp_dir / "out.csv"
+        export_to_excel(result, xlsx_path)
+        export_to_csv(result, csv_path)
+        wb = openpyxl.load_workbook(xlsx_path)
+        assert wb.sheetnames == ["Weekly Summary", "Aged Stock Sales"]
+        assert csv_path.is_file()
+
+    assert QApplication is not None
+    return 0
+
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        raise SystemExit(_run_self_test())
+
+    from src.gui import run_app
+
     raise SystemExit(run_app())

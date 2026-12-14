@@ -27,5 +27,5 @@ python main.py
 
 ```bat
 pip install -r requirements.txt pyinstaller
-pyinstaller --noconfirm --onefile --windowed --name AgedStockChecker main.py
+pyinstaller --noconfirm --onefile --windowed --hidden-import=openpyxl --collect-submodules openpyxl --name AgedStockChecker main.py
 ```
