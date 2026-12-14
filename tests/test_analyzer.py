@@ -125,7 +125,7 @@ def test_monday_weeks_rep_groups_credit_removal_and_commissions(tmp_path: Path) 
     assert result.stats.unmatched_rows == 1
     assert result.stats.non_stock_excluded_rows == 2
     assert result.stats.total_qty == pytest.approx(5.0)
-    assert result.stats.total_sold_price == pytest.approx(2300.0)
+    assert result.stats.total_sold_price == pytest.approx(2645.0)
     # Commissions: SKU-189 (20) + SKU-165 (40) + SKU-121 (10) + SKU-219 (20) = 90
     assert result.stats.total_commission == pytest.approx(90.0)
     assert "SKU-CRED" not in set(result.dataframe["item_number"])
@@ -137,10 +137,10 @@ def test_monday_weeks_rep_groups_credit_removal_and_commissions(tmp_path: Path) 
 
     rep003, rep009 = week1.rep_groups
     assert rep003.item_count == 2
-    assert rep003.total_sold_price == pytest.approx(650.0)
+    assert rep003.total_sold_price == pytest.approx(747.50)
     assert rep003.total_commission == pytest.approx(30.0)
     assert rep009.item_count == 1
-    assert rep009.total_sold_price == pytest.approx(1200.0)
+    assert rep009.total_sold_price == pytest.approx(1380.0)
     assert rep009.total_commission == pytest.approx(40.0)
 
     assert (week2.week_start, week2.week_end) == (date(2026, 11, 30), date(2026, 12, 6))
@@ -173,9 +173,9 @@ def test_partial_credit_and_chronological_credit_matching(tmp_path: Path) -> Non
     multi = result.dataframe[result.dataframe["item_number"] == "SKU-MULTI"].iloc[0]
     later = result.dataframe[result.dataframe["item_number"] == "SKU-LATER"].iloc[0]
     assert multi["quantity"] == pytest.approx(2.0)
-    assert multi["sold_price"] == pytest.approx(1000.0)
-    assert multi["profit"] == pytest.approx(400.0)
-    assert multi["commission"] == pytest.approx(40.0)  # unit=500 -> 20 * 2 = 40
+    assert multi["sold_price"] == pytest.approx(1150.0)
+    assert multi["profit"] == pytest.approx(460.0)
+    assert multi["commission"] == pytest.approx(40.0)  # unit=575 -> 20 * 2 = 40
     assert later["quantity"] == pytest.approx(1.0)
     assert later["commission"] == pytest.approx(20.0)
 
@@ -280,7 +280,7 @@ def test_filter_recomputes_rep_groups_and_commissions(tmp_path: Path) -> None:
     assert filtered.stats.aged_sales_count == 1
     assert filtered.stats.weeks_count == 1
     assert filtered.stats.total_qty == pytest.approx(2.0)
-    assert filtered.stats.total_sold_price == pytest.approx(1200.0)
+    assert filtered.stats.total_sold_price == pytest.approx(1380.0)
     assert filtered.stats.total_commission == pytest.approx(40.0)
     assert len(filtered.weekly_groups[0].rep_groups) == 1
     assert filtered.weekly_groups[0].rep_groups[0].sales_rep == "009"
@@ -378,9 +378,9 @@ def test_real_fincon_files_regression_if_present() -> None:
     assert result.stats.aged_sales_count == 130
     assert result.stats.weeks_count == 7
     assert result.stats.total_qty == pytest.approx(161.0)
-    assert result.stats.total_sold_price == pytest.approx(116292.16)
-    assert result.stats.total_profit == pytest.approx(24949.72)
-    assert result.stats.total_commission == pytest.approx(3240.0)
+    assert result.stats.total_sold_price == pytest.approx(133736.0)
+    assert result.stats.total_profit == pytest.approx(28692.17)
+    assert result.stats.total_commission == pytest.approx(3510.0)
     for group in result.weekly_groups:
         assert group.week_start.weekday() == 0
         assert group.week_end.weekday() == 6
@@ -410,7 +410,7 @@ def test_invoice_reallocation_smart_match_and_export(tmp_path: Path) -> None:
 
     liam_group = next(rg for rg in week1.rep_groups if rg.sales_rep == "Liam")
     assert liam_group.item_count == 2  # both lines on invoice 00261001 moved
-    assert liam_group.total_sold_price == pytest.approx(650.0)
+    assert liam_group.total_sold_price == pytest.approx(747.50)
     assert liam_group.total_commission == pytest.approx(30.0)
 
     rep003_group = next(rg for rg in week1.rep_groups if rg.sales_rep == "003")
@@ -436,7 +436,7 @@ def test_column_filters_and_typed_sorting(tmp_path: Path) -> None:
     assert rep_vals == ["001", "003", "009"]
 
     price_vals = get_column_filter_values(result, "sold_price")
-    assert price_vals == ["150.00", "450.00", "500.00", "1,200.00"]
+    assert price_vals == ["172.50", "517.50", "575.00", "1,380.00"]
 
     # Column filter on customer_info + sort by sold_price descending
     filtered = filter_and_sort_result(
@@ -447,9 +447,9 @@ def test_column_filters_and_typed_sorting(tmp_path: Path) -> None:
     )
     assert filtered.stats.aged_sales_count == 3
     week1 = filtered.weekly_groups[0]
-    # Rep 009 (1200.00) precedes Rep 003 (650.00) when sorted by sold_price descending
+    # Rep 009 (1380.00) precedes Rep 003 (747.50) when sorted by sold_price descending
     assert [rg.sales_rep for rg in week1.rep_groups] == ["009", "003"]
-    assert list(week1.rep_groups[1].rows["sold_price"]) == [500.0, 150.0]
+    assert list(week1.rep_groups[1].rows["sold_price"]) == [575.0, 172.5]
 
     # Sort by date_sold ascending reverses week order too
     date_asc = filter_and_sort_result(result, sort_field="date_sold", sort_ascending=True)

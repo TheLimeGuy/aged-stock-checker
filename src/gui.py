@@ -729,7 +729,7 @@ class AgedStockWindow(QMainWindow):
         self.kpi_items = self._make_kpi_card("Aged Sales Lines")
         self.kpi_weeks = self._make_kpi_card("Weeks (Mon–Sun)")
         self.kpi_qty = self._make_kpi_card("Total Qty Sold")
-        self.kpi_total = self._make_kpi_card("Total Sold Price")
+        self.kpi_total = self._make_kpi_card("Total Sold (Incl. VAT)")
         self.kpi_commission = self._make_kpi_card("Total Commission")
         for card, _ in (
             self.kpi_items,

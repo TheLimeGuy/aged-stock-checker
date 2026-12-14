@@ -129,7 +129,7 @@ def test_gui_reallocation_header_filters_sorting_and_removed_widgets(
 
     assert "⏷" in win.tree.headerItem().text(3)
     assert win.kpi_items[1].text() == "1"
-    assert win.kpi_total[1].text() == "R 500.00"
+    assert win.kpi_total[1].text() == "R 575.00"
     assert win.kpi_commission[1].text() == "R 20.00"
     assert win.clear_filters_btn.isEnabled()
 

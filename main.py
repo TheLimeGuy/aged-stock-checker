@@ -38,6 +38,7 @@ def _run_self_test() -> int:
         )
         result = run_analysis(sales_path, stock_path, min_days=120)
         assert result.stats.aged_sales_count == 1
+        assert result.stats.total_sold_price == 575.0
         assert result.stats.total_commission == 20.0
         assert pd.notna(result.dataframe["sold_price"].iloc[0])
 

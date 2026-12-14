@@ -41,6 +41,7 @@ COMMISSION_BRACKETS: tuple[tuple[Decimal, Decimal, Decimal, Decimal, Decimal], .
 FLAT_TOP_THRESHOLD = Decimal("13000")
 FLAT_TOP_COMMISSION = Decimal("250")
 COMMISSION_INCREMENT = Decimal("10")
+VAT_MULTIPLIER = 1.15
 
 NAMED_REPS: tuple[str, ...] = ("Liam", "Amanda", "Lesego", "Tebogo")
 
@@ -307,8 +308,8 @@ def load_sales_data(path: Path) -> pd.DataFrame:
         )
 
     df["quantity"] = _parse_numeric_series(df["QUANTITY"])
-    df["sold_price"] = _parse_numeric_series(df["RETAIL"])
-    df["profit"] = _parse_numeric_series(df["GROSS"])
+    df["sold_price"] = (_parse_numeric_series(df["RETAIL"]) * VAT_MULTIPLIER).round(2)
+    df["profit"] = (_parse_numeric_series(df["GROSS"]) * VAT_MULTIPLIER).round(2)
     return df
 
 
