@@ -1,0 +1,1 @@
+"""Aged Stock Checker package."""

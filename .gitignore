@@ -1,0 +1,19 @@
+# Sample Fincon exports & user outputs
+SALESAN.TXT
+STOCK.TXT
+*.TXT
+*.csv
+*.xlsx
+
+# Python / Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
