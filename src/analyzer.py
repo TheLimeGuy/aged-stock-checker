@@ -42,6 +42,8 @@ FLAT_TOP_THRESHOLD = Decimal("13000")
 FLAT_TOP_COMMISSION = Decimal("250")
 COMMISSION_INCREMENT = Decimal("10")
 
+NAMED_REPS: tuple[str, ...] = ("Liam", "Amanda", "Lesego", "Tebogo")
+
 OUTPUT_COLUMNS = [
     "week_start",
     "week_end",
@@ -426,10 +428,163 @@ def _format_week_label(week_start: date, week_end: date) -> str:
     return f"Mon {week_start:%d %b %Y} - Sun {week_end:%d %b %Y}"
 
 
-def _build_weekly_groups(result_df: pd.DataFrame) -> list[WeeklyGroup]:
+def format_field_value(field: str, value: object) -> str:
+    """Format a dataframe field consistently for display and Excel-style column filtering."""
+    if value is None:
+        return ""
+    if field in ("date_purchased", "date_sold"):
+        return value.strftime("%d/%m/%Y")
+    if field == "days_in_store":
+        return str(int(value))
+    if field == "quantity":
+        num = float(value)
+        return f"{num:,.2f}" if num % 1 else f"{int(num):,}"
+    if field in ("sold_price", "profit"):
+        return f"{float(value):,.2f}"
+    if field == "commission":
+        return f"R {float(value):,.2f}"
+    return str(value)
+
+
+def get_column_filter_values(result: AnalysisResult, field: str) -> list[str]:
+    """Return naturally sorted unique display values for `field` across `result`."""
+    if result.dataframe.empty or field not in result.dataframe.columns:
+        return []
+
+    raw_series = result.dataframe[field]
+    if field in ("date_purchased", "date_sold"):
+        unique_vals = sorted(set(raw_series.tolist()))
+    elif field in ("days_in_store", "quantity", "sold_price", "profit", "commission"):
+        unique_vals = sorted(set(raw_series.tolist()), key=float)
+    else:
+        unique_vals = sorted(set(raw_series.astype(str).tolist()), key=str.casefold)
+    return [format_field_value(field, val) for val in unique_vals]
+
+
+def resolve_invoice_matches(result: AnalysisResult, invoice_query: str) -> list[str]:
+    """Match an invoice query against loaded aged invoices (exact, then leading-zero agnostic)."""
+    query = invoice_query.strip()
+    if not query or result.dataframe.empty:
+        return []
+
+    invoices = sorted(set(result.dataframe["invoice_number"].astype(str).tolist()))
+    query_upper = query.upper()
+    exact = [inv for inv in invoices if inv.upper() == query_upper]
+    if exact:
+        return exact
+
+    stripped_query = query_upper.lstrip("0")
+    if not stripped_query:
+        return []
+    return [inv for inv in invoices if inv.upper().lstrip("0") == stripped_query]
+
+
+def _recompute_result_from_df(
+    base_stats: AnalysisStats,
+    df: pd.DataFrame,
+    *,
+    sort_field: str | None = None,
+    sort_ascending: bool = True,
+) -> AnalysisResult:
+    """Rebuild WeeklyGroups and AnalysisStats from an updated aged-sales DataFrame."""
+    weekly_groups = _build_weekly_groups(
+        df, sort_field=sort_field, sort_ascending=sort_ascending
+    )
+    if weekly_groups:
+        ordered_df = pd.concat([rg.rows for wg in weekly_groups for rg in wg.rep_groups], ignore_index=True)
+    else:
+        ordered_df = df.reset_index(drop=True)
+
+    stats = AnalysisStats(
+        total_sales_rows=base_stats.total_sales_rows,
+        matched_stock_rows=base_stats.matched_stock_rows,
+        unmatched_rows=base_stats.unmatched_rows,
+        non_stock_excluded_rows=base_stats.non_stock_excluded_rows,
+        missing_purchase_date_rows=base_stats.missing_purchase_date_rows,
+        credited_items_removed=base_stats.credited_items_removed,
+        aged_sales_count=len(ordered_df),
+        weeks_count=len(weekly_groups),
+        total_qty=float(ordered_df["quantity"].sum()) if not ordered_df.empty else 0.0,
+        total_sold_price=(
+            round(float(ordered_df["sold_price"].sum()), 2) if not ordered_df.empty else 0.0
+        ),
+        total_profit=(
+            round(float(ordered_df["profit"].sum()), 2) if not ordered_df.empty else 0.0
+        ),
+        total_commission=(
+            round(float(ordered_df["commission"].sum()), 2) if not ordered_df.empty else 0.0
+        ),
+    )
+    return AnalysisResult(dataframe=ordered_df, weekly_groups=weekly_groups, stats=stats)
+
+
+def apply_rep_reallocations(
+    result: AnalysisResult,
+    reallocations: dict[str, str],
+) -> AnalysisResult:
+    """Return a copy of `result` with invoice sales reps updated per `reallocations`."""
+    if not reallocations or result.dataframe.empty:
+        return result
+
+    df = result.dataframe.copy()
+    for invoice_no, new_rep in reallocations.items():
+        mask = df["invoice_number"] == invoice_no
+        if mask.any():
+            df.loc[mask, "sales_rep"] = new_rep
+
+    df = df.sort_values(
+        by=["week_start", "sales_rep", "date_sold", "invoice_number", "item_number"],
+        ascending=[False, True, False, True, True],
+    ).reset_index(drop=True)
+    return _recompute_result_from_df(result.stats, df)
+
+
+def _sort_dataframe(df: pd.DataFrame, sort_field: str | None, sort_ascending: bool) -> pd.DataFrame:
+    """Sort leaf rows cleanly using typed or case-insensitive comparison."""
+    if df.empty:
+        return df.reset_index(drop=True)
+    if not sort_field or sort_field not in df.columns:
+        return df.sort_values(
+            by=["date_sold", "invoice_number", "item_number"],
+            ascending=[False, True, True],
+        ).reset_index(drop=True)
+
+    sort_df = df.copy()
+    if pd.api.types.is_string_dtype(sort_df[sort_field]) or sort_df[sort_field].dtype == object:
+        # Preserve chronological/numeric sorting when column holds date/number objects
+        sample = sort_df[sort_field].iloc[0]
+        if isinstance(sample, (date, int, float)):
+            key_col = sort_df[sort_field]
+        else:
+            key_col = sort_df[sort_field].astype(str).str.casefold()
+    else:
+        key_col = sort_df[sort_field]
+
+    sort_df["_sort_key"] = key_col
+    sort_df = sort_df.sort_values(
+        by=["_sort_key", "date_sold", "invoice_number", "item_number"],
+        ascending=[sort_ascending, False, True, True],
+        kind="mergesort",
+    ).drop(columns=["_sort_key"])
+    return sort_df.reset_index(drop=True)
+
+
+def _build_weekly_groups(
+    result_df: pd.DataFrame,
+    *,
+    sort_field: str | None = None,
+    sort_ascending: bool = True,
+) -> list[WeeklyGroup]:
     """Group sorted aged sales DataFrame into WeekGroup -> RepGroup hierarchy."""
     if result_df.empty:
         return []
+
+    rep_subtotal_attr = {
+        "quantity": "total_qty",
+        "sold_price": "total_sold_price",
+        "profit": "total_profit",
+        "commission": "total_commission",
+    }.get(sort_field or "")
 
     weekly_groups: list[WeeklyGroup] = []
     for week_start, week_df in result_df.groupby("week_start", sort=False):
@@ -437,10 +592,7 @@ def _build_weekly_groups(result_df: pd.DataFrame) -> list[WeeklyGroup]:
 
         rep_groups: list[RepGroup] = []
         for rep, rep_df in week_df.groupby("sales_rep", sort=True):
-            rep_sorted = rep_df.sort_values(
-                by=["date_sold", "invoice_number", "item_number"],
-                ascending=[False, True, True],
-            ).reset_index(drop=True)
+            rep_sorted = _sort_dataframe(rep_df, sort_field, sort_ascending)
             rep_groups.append(
                 RepGroup(
                     sales_rep=str(rep),
@@ -451,6 +603,14 @@ def _build_weekly_groups(result_df: pd.DataFrame) -> list[WeeklyGroup]:
                     total_commission=round(float(rep_sorted["commission"].sum()), 2),
                     rows=rep_sorted,
                 )
+            )
+
+        if sort_field == "sales_rep":
+            rep_groups.sort(key=lambda rg: rg.sales_rep.casefold(), reverse=not sort_ascending)
+        elif rep_subtotal_attr is not None:
+            rep_groups.sort(
+                key=lambda rg: getattr(rg, rep_subtotal_attr),
+                reverse=not sort_ascending,
             )
 
         weekly_groups.append(
@@ -467,6 +627,11 @@ def _build_weekly_groups(result_df: pd.DataFrame) -> list[WeeklyGroup]:
                 rows=week_df.reset_index(drop=True),
             )
         )
+
+    if sort_field == "date_sold":
+        weekly_groups.sort(key=lambda wg: wg.week_start, reverse=not sort_ascending)
+    else:
+        weekly_groups.sort(key=lambda wg: wg.week_start, reverse=True)
     return weekly_groups
 
 
@@ -587,44 +752,50 @@ def analyze_aged_stock(
     return AnalysisResult(dataframe=result_df, weekly_groups=weekly_groups, stats=stats)
 
 
-def filter_analysis_result(result: AnalysisResult, query: str) -> AnalysisResult:
-    """Filter an AnalysisResult by search text and recompute week/rep groups and totals."""
-    needle = query.strip().lower()
-    if not needle or result.dataframe.empty:
+def filter_and_sort_result(
+    result: AnalysisResult,
+    *,
+    query: str = "",
+    column_filters: dict[str, set[str]] | None = None,
+    sort_field: str | None = None,
+    sort_ascending: bool = True,
+) -> AnalysisResult:
+    """Apply text search, Excel-style per-column filters, and sorting to `result`."""
+    if result.dataframe.empty:
         return result
 
     df = result.dataframe
-    mask = (
-        df["invoice_number"].str.lower().str.contains(needle, regex=False)
-        | df["item_number"].str.lower().str.contains(needle, regex=False)
-        | df["description"].str.lower().str.contains(needle, regex=False)
-        | df["sales_rep"].str.lower().str.contains(needle, regex=False)
-        | df["customer_info"].str.lower().str.contains(needle, regex=False)
-    )
-    filtered_df = df[mask].reset_index(drop=True)
-    weekly_groups = _build_weekly_groups(filtered_df)
+    mask = pd.Series(True, index=df.index)
 
-    stats = AnalysisStats(
-        total_sales_rows=result.stats.total_sales_rows,
-        matched_stock_rows=result.stats.matched_stock_rows,
-        unmatched_rows=result.stats.unmatched_rows,
-        non_stock_excluded_rows=result.stats.non_stock_excluded_rows,
-        missing_purchase_date_rows=result.stats.missing_purchase_date_rows,
-        credited_items_removed=result.stats.credited_items_removed,
-        aged_sales_count=len(filtered_df),
-        weeks_count=len(weekly_groups),
-        total_qty=float(filtered_df["quantity"].sum()) if not filtered_df.empty else 0.0,
-        total_sold_price=(
-            round(float(filtered_df["sold_price"].sum()), 2) if not filtered_df.empty else 0.0
-        ),
-        total_profit=(
-            round(float(filtered_df["profit"].sum()), 2) if not filtered_df.empty else 0.0
-        ),
-        total_commission=(
-            round(float(filtered_df["commission"].sum()), 2) if not filtered_df.empty else 0.0
-        ),
+    needle = query.strip().lower()
+    if needle:
+        mask &= (
+            df["invoice_number"].str.lower().str.contains(needle, regex=False)
+            | df["item_number"].str.lower().str.contains(needle, regex=False)
+            | df["description"].str.lower().str.contains(needle, regex=False)
+            | df["sales_rep"].str.lower().str.contains(needle, regex=False)
+            | df["customer_info"].str.lower().str.contains(needle, regex=False)
+        )
+
+    if column_filters:
+        for field, allowed_values in column_filters.items():
+            if field not in df.columns:
+                continue
+            formatted = df[field].map(lambda val, f=field: format_field_value(f, val))
+            mask &= formatted.isin(allowed_values)
+
+    filtered_df = df[mask].reset_index(drop=True)
+    return _recompute_result_from_df(
+        result.stats,
+        filtered_df,
+        sort_field=sort_field,
+        sort_ascending=sort_ascending,
     )
-    return AnalysisResult(dataframe=filtered_df, weekly_groups=weekly_groups, stats=stats)
+
+
+def filter_analysis_result(result: AnalysisResult, query: str) -> AnalysisResult:
+    """Filter an AnalysisResult by search text and recompute week/rep groups and totals."""
+    return filter_and_sort_result(result, query=query)
 
 
 def run_analysis(

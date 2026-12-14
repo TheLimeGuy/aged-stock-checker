@@ -12,12 +12,16 @@ import pytest
 from src.analyzer import (
     FinconFileError,
     analyze_aged_stock,
+    apply_rep_reallocations,
     calculate_item_commission,
     export_to_csv,
     export_to_excel,
     filter_analysis_result,
+    filter_and_sort_result,
+    get_column_filter_values,
     load_sales_data,
     load_stock_data,
+    resolve_invoice_matches,
     run_analysis,
 )
 from src.paths import discover_fincon_files
@@ -383,3 +387,70 @@ def test_real_fincon_files_regression_if_present() -> None:
         assert sum(rg.total_commission for rg in group.rep_groups) == pytest.approx(
             group.total_commission
         )
+
+
+def test_invoice_reallocation_smart_match_and_export(tmp_path: Path) -> None:
+    sales_path = tmp_path / "SALESAN.TXT"
+    stock_path = tmp_path / "STOCK.TXT"
+    # Multi-line invoice 00261001 under Rep 003 (SKU-189 + SKU-165, both >120 days)
+    extra = [
+        '"SKU-165","USB-C DOCK","003","00261001","CUSTA","07/12/2026","1.00","150.00","90.00","60.00","40.0","0.0000"'
+    ]
+    _write_sample_sales(sales_path, extra_rows=extra)
+    _write_sample_stock(stock_path)
+
+    result = run_analysis(sales_path, stock_path, min_days=120)
+    assert resolve_invoice_matches(result, "261001") == ["00261001"]
+    assert resolve_invoice_matches(result, "00261001") == ["00261001"]
+    assert resolve_invoice_matches(result, "999999") == []
+
+    reallocated = apply_rep_reallocations(result, {"00261001": "Liam"})
+    week1 = reallocated.weekly_groups[0]
+    assert [rg.sales_rep for rg in week1.rep_groups] == ["003", "009", "Liam"]
+
+    liam_group = next(rg for rg in week1.rep_groups if rg.sales_rep == "Liam")
+    assert liam_group.item_count == 2  # both lines on invoice 00261001 moved
+    assert liam_group.total_sold_price == pytest.approx(650.0)
+    assert liam_group.total_commission == pytest.approx(30.0)
+
+    rep003_group = next(rg for rg in week1.rep_groups if rg.sales_rep == "003")
+    assert rep003_group.item_count == 1
+    assert rep003_group.total_commission == pytest.approx(10.0)
+
+    xlsx_out = tmp_path / "realloc.xlsx"
+    export_to_excel(reallocated, xlsx_out)
+    wb = openpyxl.load_workbook(xlsx_out)
+    rep_ws = wb["Rep Summary (Weekly)"]
+    rep_names = [rep_ws.cell(row=r, column=2).value for r in range(2, rep_ws.max_row)]
+    assert "Liam" in rep_names
+
+
+def test_column_filters_and_typed_sorting(tmp_path: Path) -> None:
+    sales_path = tmp_path / "SALESAN.TXT"
+    stock_path = tmp_path / "STOCK.TXT"
+    _write_sample_sales(sales_path)
+    _write_sample_stock(stock_path)
+
+    result = run_analysis(sales_path, stock_path, min_days=120)
+    rep_vals = get_column_filter_values(result, "sales_rep")
+    assert rep_vals == ["001", "003", "009"]
+
+    price_vals = get_column_filter_values(result, "sold_price")
+    assert price_vals == ["150.00", "450.00", "500.00", "1,200.00"]
+
+    # Column filter on customer_info + sort by sold_price descending
+    filtered = filter_and_sort_result(
+        result,
+        column_filters={"sales_rep": {"003", "009"}},
+        sort_field="sold_price",
+        sort_ascending=False,
+    )
+    assert filtered.stats.aged_sales_count == 3
+    week1 = filtered.weekly_groups[0]
+    # Rep 009 (1200.00) precedes Rep 003 (650.00) when sorted by sold_price descending
+    assert [rg.sales_rep for rg in week1.rep_groups] == ["009", "003"]
+    assert list(week1.rep_groups[1].rows["sold_price"]) == [500.0, 150.0]
+
+    # Sort by date_sold ascending reverses week order too
+    date_asc = filter_and_sort_result(result, sort_field="date_sold", sort_ascending=True)
+    assert date_asc.weekly_groups[0].week_start < date_asc.weekly_groups[1].week_start
