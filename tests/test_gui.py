@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -25,11 +26,13 @@ def qapp() -> QApplication:
     return app
 
 
-def _wait_until_loaded(window: AgedStockWindow, timeout_steps: int = 100) -> None:
-    for _ in range(timeout_steps):
-        QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 50)
-        if window._worker_thread is None or not window._worker_thread.isRunning():
+def _wait_until_loaded(window: AgedStockWindow, timeout_seconds: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents)
+        if window._worker_thread is None:
             return
+        time.sleep(0.02)
     raise TimeoutError("Timed out waiting for background load worker")
 
 
